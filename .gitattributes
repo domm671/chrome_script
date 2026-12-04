@@ -1,0 +1,2 @@
+# Preserve the verified userscript bytes across Git line-ending settings.
+*.user.js -text whitespace=cr-at-eol
