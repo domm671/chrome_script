@@ -50,7 +50,7 @@
 // @match              *://missav.media/*
 // @description        Discover available media used by the player and save supported public, unencrypted sources.
 // @description:zh-CN  识别播放器使用的视频源并保存受支持的公开无加密媒体。
-// @version            2026.12.4.2
+// @version            2026.12.17.1
 // @run-at             document-start
 // @grant              none
 // @sandbox            raw
@@ -65,6 +65,8 @@
     const DISK_THRESHOLD = 32 * 1024 * 1024;
     const MAX_PART_BUFFER = 64 * 1024 * 1024;
     const STAGED_FILE_RETENTION = 24 * 60 * 60 * 1000;
+    const STAGING_DIRECTORY = 'missav-download-tool-staging';
+    const MEDIA_TYPES = { ts: 'video/mp2t', mp4: 'video/mp4', m4a: 'audio/mp4' };
     const MAX_PARTS = 8000;
     const MAX_SOURCES = 40;
     const PARALLEL = 4;
@@ -865,19 +867,29 @@
         await checkIsoProtection(blob, boxes);
     }
 
-    async function openDiskStage(ext) {
-        const root = await navigator.storage.getDirectory();
-        const directory = await root.getDirectoryHandle('missav-download-tool-staging', { create: true });
+    async function clearOldDiskStages(directory) {
+        const cutoff = Date.now() - STAGED_FILE_RETENTION;
+        const result = { removed: 0, failed: false };
         for await (const [name, entry] of directory.entries()) {
-            if (entry.kind !== 'file' || !/^media-[0-9a-f-]{36}\.(?:ts|mp4|m4a)$/.test(name)) continue;
+            if (entry.kind !== 'file' ||
+                !/^media-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.(?:ts|mp4|m4a)$/.test(name)) continue;
             try {
                 const file = await entry.getFile();
-                // An open writer leaves a zero-byte entry until it commits.
-                if (file.size && Date.now() - file.lastModified >= STAGED_FILE_RETENTION) await directory.removeEntry(name);
-            } catch {
-                // Another tab may have removed the entry already.
+                // Legacy tabs may still be handing recently written files to the browser.
+                if (!file.size || file.lastModified > cutoff) continue;
+                await directory.removeEntry(name);
+                result.removed++;
+            } catch (error) {
+                if (error?.name !== 'NotFoundError') result.failed = true;
             }
         }
+        return result;
+    }
+
+    async function openDiskStage(ext) {
+        const root = await navigator.storage.getDirectory();
+        const directory = await root.getDirectoryHandle(STAGING_DIRECTORY, { create: true });
+        await clearOldDiskStages(directory);
         const name = 'media-' + crypto.randomUUID() + '.' + ext;
         const handle = await directory.getFileHandle(name, { create: true });
         try {
@@ -888,29 +900,83 @@
         }
     }
 
-    function diskError(error) {
+    function diskError(error, destination = false) {
+        if (destination) {
+            return new DownloadError(error?.name === 'QuotaExceededError'
+                ? '所选磁盘的可用空间不足。'
+                : '无法写入所选文件，请检查磁盘空间、文件权限和占用情况。');
+        }
         return new DownloadError(error?.name === 'QuotaExceededError'
             ? '浏览器磁盘暂存空间或站点存储配额不足。'
             : '浏览器无法完成磁盘暂存，请检查磁盘空间和站点数据设置。');
     }
 
-    async function savePlan(plan, label, signal) {
-        if (plan.direct) {
-            const { body } = await request(plan.direct, signal, 'DASH 轨道');
-            await directFormat(body, true);
-            save(body, plan.ext, label, signal);
-            return;
+    function canPickSaveTarget() {
+        if (!window.isSecureContext || typeof window.showSaveFilePicker !== 'function') return false;
+        try {
+            return window.top.location.origin === window.location.origin;
+        } catch {
+            return false;
         }
+    }
 
+    async function pickSaveTarget(ext, label) {
+        try {
+            return await window.showSaveFilePicker({
+                suggestedName: fileName(ext, label),
+                types: [{ description: '媒体文件', accept: { [MEDIA_TYPES[ext]]: ['.' + ext] } }]
+            });
+        } catch (error) {
+            if (error?.name === 'AbortError') throw new DownloadError('已取消选择保存位置。');
+            throw new DownloadError('无法打开保存窗口，请在 HTTPS 顶层播放器页面重试。');
+        }
+    }
+
+    async function savePlan(plan, label, signal, target = null) {
         const output = [];
-        let tryDisk = typeof navigator.storage?.getDirectory === 'function' && typeof crypto.randomUUID === 'function';
+        let tryDisk = !target && typeof navigator.storage?.getDirectory === 'function' && typeof crypto.randomUUID === 'function';
         let stage;
+        let targetWriter;
+        let committed = false;
         let handedOff = false;
         let bytes = 0;
-        const memoryBudget = () => !tryDisk && !stage ? {
+        const memoryBudget = () => !target && !tryDisk && !stage ? {
             left: MAX_DOWNLOAD - bytes,
             message: '整部视频超过 512 MiB，当前页面无法使用磁盘暂存。可在支持站点存储的新版浏览器中，从 HTTPS 顶层播放器页重试。'
         } : undefined;
+
+        const write = async body => {
+            throwIfCancelled(signal);
+            try {
+                await (targetWriter || stage.writer).write(body);
+            } catch (error) {
+                throw diskError(error, Boolean(targetWriter));
+            }
+        };
+
+        const finishTarget = async () => {
+            refreshRoute();
+            throwIfCancelled(signal);
+            try {
+                await targetWriter.close();
+            } catch (error) {
+                throw diskError(error, true);
+            }
+            committed = true;
+            let cleanup = '';
+            if (typeof navigator.storage?.getDirectory === 'function') {
+                try {
+                    const root = await navigator.storage.getDirectory();
+                    const directory = await root.getDirectoryHandle(STAGING_DIRECTORY);
+                    const { removed, failed } = await clearOldDiskStages(directory);
+                    if (removed) cleanup += ' · 已清理 ' + removed + ' 个旧暂存文件';
+                    if (failed) cleanup += ' · 部分旧暂存清理失败';
+                } catch (error) {
+                    if (error?.name !== 'NotFoundError') cleanup += ' · 旧暂存清理失败';
+                }
+            }
+            message('已保存 · ' + target.name + cleanup);
+        };
 
         const append = async body => {
             throwIfCancelled(signal);
@@ -922,16 +988,11 @@
                     message('磁盘暂存不可用，已切换到内存保存（最多 512 MiB）。');
                 }
                 if (stage) {
-                    const pending = output.splice(0);
-                    for (const chunk of pending) {
-                        throwIfCancelled(signal);
-                        try { await stage.writer.write(chunk); } catch (error) { throw diskError(error); }
-                    }
+                    for (const chunk of output.splice(0)) await write(chunk);
                 }
             }
-            throwIfCancelled(signal);
-            if (stage) {
-                try { await stage.writer.write(body); } catch (error) { throw diskError(error); }
+            if (stage || targetWriter) {
+                await write(body);
             } else {
                 output.push(body);
             }
@@ -950,6 +1011,26 @@
         };
 
         try {
+            if (target) {
+                refreshRoute();
+                throwIfCancelled(signal);
+                try {
+                    targetWriter = await target.createWritable({ mode: 'exclusive' });
+                } catch (error) {
+                    throw diskError(error, true);
+                }
+            }
+            if (plan.direct) {
+                const { body } = await request(plan.direct, signal, 'DASH 轨道');
+                await directFormat(body, true);
+                if (targetWriter) {
+                    await write(body);
+                    await finishTarget();
+                } else {
+                    save(body, plan.ext, label, signal);
+                }
+                return;
+            }
             if (plan.init) {
                 const { body } = await request(plan.init.url, signal, '初始化段',
                     { range: plan.init.range, part: 'single', budget: memoryBudget() });
@@ -982,12 +1063,13 @@
                     }
                 }
                 const completed = start + batch.length;
-                message((stage ? '已写入磁盘 ' : '已读取 ') + completed + ' / ' + plan.parts.length +
+                message((targetWriter ? '已写入目标文件 ' : stage ? '已写入磁盘 ' : '已读取 ') + completed + ' / ' + plan.parts.length +
                     ' 个分片 · ' + (bytes / (1024 * 1024)).toFixed(1) + ' MiB');
             }
 
-            const type = plan.ext === 'ts' ? 'video/mp2t' : plan.ext === 'm4a' ? 'audio/mp4' : 'video/mp4';
-            if (stage) {
+            if (targetWriter) {
+                await finishTarget();
+            } else if (stage) {
                 refreshRoute();
                 throwIfCancelled(signal);
                 let file;
@@ -998,12 +1080,13 @@
                     throw diskError(error);
                 }
                 if (file.size !== bytes) throw new DownloadError('磁盘暂存文件长度不符，已停止保存。');
-                save(file.slice(0, file.size, type), plan.ext, label, signal);
+                save(file.slice(0, file.size, MEDIA_TYPES[plan.ext]), plan.ext, label, signal);
                 handedOff = true;
             } else {
-                save(new Blob(output, { type }), plan.ext, label, signal);
+                save(new Blob(output, { type: MEDIA_TYPES[plan.ext] }), plan.ext, label, signal);
             }
         } finally {
+            if (targetWriter && !committed) await targetWriter.abort().catch(() => {});
             if (stage && !handedOff) {
                 await stage.writer.abort().catch(() => {});
                 await stage.directory.removeEntry(stage.name).catch(() => {});
@@ -1011,18 +1094,22 @@
         }
     }
 
-    function save(blob, ext, label, signal) {
-        refreshRoute();
-        throwIfCancelled(signal);
-        if (protectedPage) throw new DownloadError('播放器报告了受保护媒体，已停止下载。');
+    function fileName(ext, label) {
         const title = doc.querySelector('.order-first h1, h1')?.textContent.trim() || doc.title.trim() || 'video';
         let name = (label ? title + ' - ' + label : title).replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ')
             .replace(/\s+/g, ' ').slice(0, 100).replace(/^[. ]+|[. ]+$/g, '') || 'video';
         if (/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name)) name = '_' + name;
+        return name + '.' + ext;
+    }
+
+    function save(blob, ext, label, signal) {
+        refreshRoute();
+        throwIfCancelled(signal);
+        if (protectedPage) throw new DownloadError('播放器报告了受保护媒体，已停止下载。');
         const objectUrl = URL.createObjectURL(blob);
         const anchor = doc.createElement('a');
         anchor.href = objectUrl;
-        anchor.download = name + '.' + ext;
+        anchor.download = fileName(ext, label);
         anchor.hidden = true;
         doc.body.append(anchor);
         try {
@@ -1051,14 +1138,33 @@
             const { body, base } = await request(source.url, signal, 'DASH 清单', { manifest: true });
             source.checked = parseDash(await body.text(), base);
         }
-        message(source.checked.plan ? '清单检查通过，可以下载或复制地址。' : '清单检查通过，请选择视频质量或轨道。');
+        message(source.checked.plan ? '清单检查通过，可以下载或复制地址。' : '清单检查通过，请选择变体或轨道。');
     }
 
-    async function downloadHls(url, label, signal) {
+    async function downloadHls(url, label, signal, checkedExt) {
         if (blockedVariants.has(url)) throw new DownloadError('此 HLS 变体使用独立的音频或视频清单，当前无法在浏览器内合并。');
+        let target = null;
+        if (canPickSaveTarget()) {
+            if (!checkedExt) throw new DownloadError('请选择并检查具体的 HLS 变体。');
+            target = await pickSaveTarget(checkedExt, label);
+        }
         const manifest = await getHls(url, signal);
         if (!manifest.plan) throw new DownloadError('该地址是另一层主清单，请检查后选择媒体清单。');
-        await savePlan(manifest.plan, label, signal);
+        if (checkedExt && manifest.plan.ext !== checkedExt) throw new DownloadError('HLS 文件格式已变化，请重新检查清单。');
+        await savePlan(manifest.plan, label, signal, target);
+    }
+
+    async function downloadDash(source, track, signal) {
+        const target = canPickSaveTarget() ? await pickSaveTarget(track.ext, track.label) : null;
+        const { body, base } = await request(source.url, signal, 'DASH 清单', { manifest: true });
+        const refreshed = parseDash(await body.text(), base).tracks;
+        const current = refreshed[source.checked.tracks.indexOf(track)];
+        if (!current || current.ext !== track.ext || current.label !== track.label || current.mediaBase !== track.mediaBase ||
+            !current.nodes.at(-1).isEqualNode(track.nodes.at(-1))) {
+            throw new DownloadError('DASH 清单已变化，请重新检查后再选轨道。');
+        }
+        const plan = dashPlan(current.nodes, current.mediaBase, current.duration, current.ext);
+        await savePlan(plan, current.label, signal, target);
     }
 
     async function downloadDirect(source, signal) {
@@ -1076,13 +1182,14 @@
         save(blob.slice(0, blob.size, mime), ext, '', signal);
     }
 
-    async function checkVariant(url, signal) {
+    async function checkVariant({ url, label }, signal) {
         const result = await getHls(url, signal);
         addSource(url, url, '', 'HLS 变体', 'HLS');
         const source = sources.get(url);
         if (!source) throw new DownloadError('来源列表已满，请刷新播放器页面。');
         source.checked = result;
-        message(result.plan ? '变体检查通过，可在新增的媒体清单条目中复制地址。' : '已展开下一层 HLS 主清单。');
+        source.label = label;
+        message(result.plan ? '变体检查通过，请在媒体清单条目中下载或复制地址。' : '已展开下一层 HLS 主清单。');
     }
 
     async function copyUrl(url) {
@@ -1183,6 +1290,7 @@
             panel.title.textContent = '视频下载 · ' + sources.size;
             panel.cancel.disabled = !active;
             const allowed = !active && !protectedPage;
+            const useFilePicker = canPickSaveTarget();
             const notes = [];
             if (!sources.size) notes.push('暂无可用来源。请开始播放，再重新扫描。');
             if (mediaSourceSeen || blobSeen) notes.push('检测到 Blob / MediaSource，优先使用实际播放清单或直链。');
@@ -1209,31 +1317,24 @@
                         create(row, 'small', '此变体使用独立音轨或视频清单。');
                         continue;
                     }
-                    button(row, '下载', () => run(signal => downloadHls(source.url, '', signal)), !allowed);
+                    button(row, useFilePicker ? '选择路径并下载' : '下载',
+                        () => run(signal => downloadHls(source.url, source.label || '', signal, source.checked.plan.ext)), !allowed);
                     button(row, '复制地址', () => copyUrl(source.url), !allowed);
                 }
                 for (const variant of source.checked.variants || []) {
                     const item = create(row, 'div');
                     create(item, 'small', variant.label + (variant.blocked ? ' · 使用独立音轨或视频清单' : ''));
                     if (variant.blocked) continue;
-                    button(item, '下载', () => run(signal => downloadHls(variant.url, variant.label, signal)), !allowed);
-                    button(item, '检查变体', () => run(signal => checkVariant(variant.url, signal)), !allowed);
+                    if (!useFilePicker) {
+                        button(item, '下载', () => run(signal => downloadHls(variant.url, variant.label, signal)), !allowed);
+                    }
+                    button(item, '检查变体', () => run(signal => checkVariant(variant, signal)), !allowed);
                 }
                 for (const track of source.checked.tracks || []) {
                     const item = create(row, 'div');
                     create(item, 'small', track.label);
-                    button(item, '下载轨道', () => run(async signal => {
-                        const { body, base } = await request(source.url, signal, 'DASH 清单', { manifest: true });
-                        const refreshed = parseDash(await body.text(), base).tracks;
-                        const index = source.checked.tracks.indexOf(track);
-                        const current = refreshed[index];
-                        if (!current || current.label !== track.label || current.mediaBase !== track.mediaBase ||
-                            !current.nodes.at(-1).isEqualNode(track.nodes.at(-1))) {
-                            throw new DownloadError('DASH 清单已变化，请重新检查后再选轨道。');
-                        }
-                        const plan = dashPlan(current.nodes, current.mediaBase, current.duration, current.ext);
-                        await savePlan(plan, current.label, signal);
-                    }), !allowed);
+                    button(item, useFilePicker ? '选择路径并下载轨道' : '下载轨道',
+                        () => run(signal => downloadDash(source, track, signal)), !allowed);
                 }
                 if (source.checked.tracks) button(row, '复制 MPD 地址', () => copyUrl(source.url), !allowed);
             }
