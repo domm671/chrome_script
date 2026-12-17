@@ -39,7 +39,7 @@
 // @name:zh-HK         MissAV視頻下載工具
 // @name:zh-SG         MissAV视频下载工具
 // @name:zh-TW         MissAV視頻下載工具
-// @author             Luuuucus,人民的勤务员 <china.qinwuyuan@gmail.com>
+// @author             domm671
 // @namespace          https://github.com/ChinaGodMan/UserScripts
 // @license            MIT
 // @match              *://missav.ws/*
@@ -50,7 +50,7 @@
 // @match              *://missav.media/*
 // @description        Discover available media used by the player and save supported public, unencrypted sources.
 // @description:zh-CN  识别播放器使用的视频源并保存受支持的公开无加密媒体。
-// @version            2026.12.17.1
+// @version            2026.12.17.2
 // @run-at             document-start
 // @grant              none
 // @sandbox            raw
@@ -1208,13 +1208,19 @@
         }
     }
 
-    async function run(task) {
+    function confirmLeaveDuringDownload(event) {
+        event.preventDefault();
+        event.returnValue = true;
+    }
+
+    async function run(task, { download = false } = {}) {
         refreshRoute();
         if (active || protectedPage) return;
         const controller = new AbortController();
         const startedRoute = routeVersion;
         active = controller;
-        message('正在检查或读取媒体…');
+        if (download) window.addEventListener('beforeunload', confirmLeaveDuringDownload, { signal: controller.signal });
+        message(download ? '正在准备下载…' : '正在检查媒体…');
         requestRender();
         try {
             await task(controller.signal);
@@ -1224,6 +1230,7 @@
                     ? error.message : '媒体处理失败。请重新扫描，或检查浏览器的网络请求。');
             }
         } finally {
+            if (download) window.removeEventListener('beforeunload', confirmLeaveDuringDownload);
             active = null;
             requestRender();
         }
@@ -1306,7 +1313,7 @@
                 create(row, 'strong', source.kind + ' · ' + source.via);
                 create(row, 'small', name);
                 if (source.kind === 'Blob' || source.kind === '直链') {
-                    button(row, '下载', () => run(signal => downloadDirect(source, signal)), !allowed);
+                    button(row, '下载', () => run(signal => downloadDirect(source, signal), { download: true }), !allowed);
                     if (source.kind === '直链') button(row, '复制地址', () => copyUrl(source.url), !allowed);
                     continue;
                 }
@@ -1318,7 +1325,8 @@
                         continue;
                     }
                     button(row, useFilePicker ? '选择路径并下载' : '下载',
-                        () => run(signal => downloadHls(source.url, source.label || '', signal, source.checked.plan.ext)), !allowed);
+                        () => run(signal => downloadHls(source.url, source.label || '', signal, source.checked.plan.ext),
+                            { download: true }), !allowed);
                     button(row, '复制地址', () => copyUrl(source.url), !allowed);
                 }
                 for (const variant of source.checked.variants || []) {
@@ -1326,7 +1334,8 @@
                     create(item, 'small', variant.label + (variant.blocked ? ' · 使用独立音轨或视频清单' : ''));
                     if (variant.blocked) continue;
                     if (!useFilePicker) {
-                        button(item, '下载', () => run(signal => downloadHls(variant.url, variant.label, signal)), !allowed);
+                        button(item, '下载', () => run(signal => downloadHls(variant.url, variant.label, signal),
+                            { download: true }), !allowed);
                     }
                     button(item, '检查变体', () => run(signal => checkVariant(variant, signal)), !allowed);
                 }
@@ -1334,7 +1343,7 @@
                     const item = create(row, 'div');
                     create(item, 'small', track.label);
                     button(item, useFilePicker ? '选择路径并下载轨道' : '下载轨道',
-                        () => run(signal => downloadDash(source, track, signal)), !allowed);
+                        () => run(signal => downloadDash(source, track, signal), { download: true }), !allowed);
                 }
                 if (source.checked.tracks) button(row, '复制 MPD 地址', () => copyUrl(source.url), !allowed);
             }

@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · English · [Script index](../README.en.md)
 
-A single-file userscript that finds media URLs used by the player. It can copy source URLs, select HLS quality levels, and save supported unencrypted media that the browser can access. Current version is **2026.12.17.1**.
+A single-file userscript that finds media URLs used by the player. It can copy source URLs, select HLS quality levels, and save supported unencrypted media that the browser can access. Current version is **2026.12.17.2**.
 
 ## Install
 
@@ -22,6 +22,8 @@ The script runs directly in the userscript manager with no build step or runtime
 | MediaSource or an iframe | Start playback, then rescan for the underlying manifest or direct URL. The script can inspect same-origin frames. Cross-origin frames require the userscript manager to run the script inside the frame. |
 
 The script checks video elements, player configuration, fetch and XHR activity, and browser resource records. It checks manifests and segments before handing the result to the browser. It retries transient network errors and lets you cancel in-progress downloads.
+
+While a download is in progress, closing, reloading, or leaving the player page triggers the browser's confirmation dialog. Choose to stay on the page to continue the download. The script removes the prompt after the download completes, fails, or is canceled. The browser supplies the dialog text. [Browser confirmation dialog details](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event)
 
 ## Large files and troubleshooting
 
